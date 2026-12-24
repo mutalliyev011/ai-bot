@@ -4,7 +4,6 @@ import asyncio
 import logging
 import httpx
 
-from dotenv import load_dotenv
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import (
@@ -15,9 +14,6 @@ from telegram.ext import (
     filters,
 )
 
-# .env fayldan o'zgaruvchilarni yuklash
-load_dotenv()
-
 # ========== CONFIG ==========
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -25,8 +21,7 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = os.getenv("MODEL", "openrouter/free")
-# Rasmni tushunadigan model (xohlasangiz .env da o'zgartirishingiz mumkin)
-VISION_MODEL = os.getenv("VISION_MODEL", MODEL)
+VISION_MODEL = os.getenv("VISION_MODEL") or MODEL
 
 MAX_HISTORY = 20
 
@@ -174,9 +169,9 @@ async def send_long_reply(update: Update, text: str):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Salom! Men OpenRouter AI botman.\n\n"
-        "Menga matn yoki rasm (izoh bilan yoki izohsiz) yuboring.\n\n"
-        "/clear - Suhbat tarixini tozalash",
+        "👋 Salom! Men OpenRouter AI botman. 🤖\n\n"
+        "💬 Menga matn yoki 🖼 rasm (izoh bilan yoki izohsiz) yuboring.\n\n"
+        "🧹 /clear - Suhbat tarixini tozalash",
         reply_to_message_id=update.message.message_id,
     )
 
@@ -186,7 +181,7 @@ async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_history.pop(user_id, None)
 
     await update.message.reply_text(
-        "Suhbat tarixi tozalandi! Yangi suhbat boshlashingiz mumkin.",
+        "🧹 Suhbat tarixi tozalandi! ✨ Yangi suhbat boshlashingiz mumkin.",
         reply_to_message_id=update.message.message_id,
     )
 
