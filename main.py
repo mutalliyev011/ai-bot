@@ -29,7 +29,7 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 _admin_id = os.getenv("ADMIN_ID", "").strip()
 ADMIN_ID = int(_admin_id) if _admin_id.isdigit() else 0
 
-# Har bir user uchun kunlik limit (restartdan keyin ham shu qiymat)
+# Boshlang'ich limit: har bir userga 1 kunda nechta (restartdan keyin ham)
 _daily_limit = os.getenv("DAILY_LIMIT", "").strip()
 DEFAULT_LIMIT = int(_daily_limit) if _daily_limit.isdigit() else 5
 MAX_LIMIT = 10000
@@ -54,9 +54,10 @@ logger = logging.getLogger(__name__)
 user_history = {}
 known_users = {}   # user_id -> True (tartib saqlanadi)
 frozen_users = {}  # user_id -> muzlatish tugaydigan vaqt
-settings = {"limit": DEFAULT_LIMIT}  # umumiy kunlik limit
-exceptions = {}    # user_id -> alohida kunlik limit
-used_counts = {}   # user_id -> (sana, ishlatilgan so'rovlar)
+# Umumiy limit: har "period" ichida "limit" ta so'rov
+settings = {"limit": DEFAULT_LIMIT, "period": timedelta(days=1)}
+exceptions = {}    # user_id -> alohida limit (period umumiy)
+used_counts = {}   # user_id -> (oyna boshlangan vaqt, ishlatilgan so'rovlar)
 
 
 # ========== HTTP CLIENT ==========
@@ -188,19 +189,28 @@ async def send_long_reply(update: Update, text: str):
         )
 
 
-# ========== KUNLIK LIMIT ==========
+# ========== SO'ROV LIMITI ==========
 
-def today():
-    return datetime.now(TZ).date()
+def format_period(period):
+    seconds = int(period.total_seconds())
+    if seconds % 86400 == 0:
+        return f"{seconds // 86400} kun"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} soat"
+    return f"{seconds // 60} daqiqa"
 
 
 def user_limit(user_id):
     return exceptions.get(user_id, settings["limit"])
 
 
-def used_today(user_id):
-    day, count = used_counts.get(user_id, (None, 0))
-    return count if day == today() else 0
+def current_window(user_id):
+    """(oyna boshlangan vaqt, ishlatilgan). Oyna tugagan bo'lsa, yangisi."""
+    start, count = used_counts.get(user_id, (None, 0))
+    now = datetime.now(TZ)
+    if start is None or now - start >= settings["period"]:
+        return now, 0
+    return start, count
 
 
 async def take_request(update: Update):
@@ -210,22 +220,28 @@ async def take_request(update: Update):
         return True
 
     limit = user_limit(user_id)
-    used = used_today(user_id)
+    if limit == 0:
+        await update.message.reply_text("⛔ Sizga hozircha ruxsat yo'q.")
+        return False
+
+    start, used = current_window(user_id)
     if used >= limit:
+        reset = start + settings["period"]
         await update.message.reply_text(
-            f"⛔ Bugungi limitingiz tugadi ({limit} ta). "
-            "Limit 00:00 (GMT+5) da yangilanadi."
+            f"⛔ Limitingiz tugadi ({limit} ta / {format_period(settings['period'])}). "
+            f"{reset:%d.%m %H:%M:%S} da yangilanadi (GMT+5)."
         )
         return False
 
-    used_counts[user_id] = (today(), used + 1)
+    used_counts[user_id] = (start, used + 1)
     return True
 
 
 # ========== MUZLATISH ==========
 
 UNITS = {
-    "m": "minutes", "min": "minutes", "mins": "minutes", "daqiqa": "minutes",
+    "m": "minutes", "min": "minutes", "mins": "minutes",
+    "minut": "minutes", "daqiqa": "minutes",
     "h": "hours", "hour": "hours", "hours": "hours", "soat": "hours",
     "d": "days", "day": "days", "days": "days", "kun": "days",
 }
@@ -285,8 +301,8 @@ async def gatekeeper(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 ADMIN_HELP = (
     "🛠 Admin panel\n\n"
-    "/limit 5 - hammaga kunlik limit\n"
-    "/except ID 20 - bitta userga alohida limit (off - bekor)\n"
+    "/limit 1 min 10 - har userga 1 daqiqada 10 ta\n"
+    "/except ID 20 - bitta userga alohida son (off - bekor)\n"
     "/limit ID 30min - muzlatish (min, hour, day)\n"
     "/unlimit ID - muzlatishni bekor qilish"
 )
@@ -327,15 +343,16 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = (
             f"📊 Userlar: {len(known_users)}\n"
             f"🧊 Muzlatilgan: {len(active)}\n"
-            f"📏 Umumiy limit: {settings['limit']}\n"
+            f"📏 Umumiy limit: {settings['limit']} ta / "
+            f"{format_period(settings['period'])}\n"
             f"⭐ Alohida limit: {len(exceptions)}"
         )
     elif query.data == "admin:users":
         rows = "\n".join(
-            f"{user_id} - {used_today(user_id)}/{user_limit(user_id)}"
+            f"{user_id} - {current_window(user_id)[1]}/{user_limit(user_id)}"
             for user_id in list(known_users)[-100:]
         )
-        text = "👥 Oxirgi userlar (bugun/limit):\n" + (rows or "Hozircha yo'q")
+        text = "👥 Oxirgi userlar (ishlatilgan/limit):\n" + (rows or "Hozircha yo'q")
     else:
         rows = "\n".join(
             f"{user_id} - {until:%d.%m.%Y %H:%M}"
@@ -353,17 +370,34 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def limit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/limit 5 - umumiy limit, /limit ID 30min - muzlatish."""
+    """/limit 1 min 10 - so'rov limiti, /limit ID 30min - muzlatish."""
     if not is_admin(update):
         return
 
     args = context.args
-    help_text = "Umumiy limit: /limit 5\nMuzlatish: /limit 123456789 30min"
+    help_text = (
+        "So'rov limiti: /limit 1 min 10\n"
+        "Muzlatish: /limit 123456789 30min"
+    )
 
-    if len(args) == 1 and args[0].isdigit() and int(args[0]) <= MAX_LIMIT:
-        settings["limit"] = int(args[0])
+    # Oxirgi qiymat son bo'lsa, bu so'rov limiti
+    if args and args[-1].isdigit() and int(args[-1]) <= MAX_LIMIT:
+        # /limit 5 deb yozilsa, muddat 1 kun
+        if len(args) == 1:
+            period = timedelta(days=1)
+        else:
+            period = parse_duration("".join(args[:-1]))
+
+        if not period:
+            await update.message.reply_text(help_text)
+            return
+
+        settings["period"] = period
+        settings["limit"] = int(args[-1])
+        used_counts.clear()  # yangi limit noldan boshlanadi
         await update.message.reply_text(
-            f"✅ Umumiy limit: kuniga {settings['limit']} ta."
+            f"✅ Umumiy limit: {format_period(period)} ichida "
+            f"{settings['limit']} ta so'rov."
         )
         return
 
@@ -417,7 +451,8 @@ async def except_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif value.isdigit() and int(value) <= MAX_LIMIT:
         exceptions[user_id] = int(value)
         await update.message.reply_text(
-            f"✅ {user_id} uchun limit: kuniga {int(value)} ta."
+            f"✅ {user_id} uchun limit: {format_period(settings['period'])} "
+            f"ichida {int(value)} ta."
         )
     else:
         await update.message.reply_text(help_text)
