@@ -5,10 +5,11 @@ import asyncio
 import logging
 import httpx
 
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.constants import ChatAction
-from telegram.error import TelegramError
+from telegram.constants import ChatAction, ChatType
+from telegram.error import TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -40,6 +41,12 @@ VISION_MODEL = os.getenv("VISION_MODEL") or MODEL
 
 MAX_HISTORY = 20
 TZ = timezone(timedelta(hours=5))  # GMT+5
+
+# Javob animatsiyasi (streaming)
+THINKING_HTML = "<tg-thinking>🌟Thinking...</tg-thinking>"
+DRAFT_FRAMES = 12      # javob taxminan nechta qadamda ochiladi
+DRAFT_DELAY = 0.4      # qadamlar orasidagi pauza (soniya)
+MAX_RICH_LENGTH = 30000
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -187,6 +194,97 @@ async def send_long_reply(update: Update, text: str):
             text[i:i + 4000],
             reply_to_message_id=reply_id if i == 0 else None,
         )
+
+
+# ========== JAVOB ANIMATSIYASI ==========
+
+def to_rich_markdown(text):
+    """Koddan tashqaridagi HTML teglar va rasm havolalarini zararsizlantiradi."""
+    parts = re.split(r"(```[\s\S]*?(?:```|$)|`[^`\n]*`)", text)
+    parts[::2] = [
+        part.replace("<", "&lt;").replace("![", "[") for part in parts[::2]
+    ]
+    return "".join(parts)
+
+
+async def call_rich(context, method, message, **params):
+    """Rich Message metodlarini Bot API orqali to'g'ridan-to'g'ri chaqiradi."""
+    params["chat_id"] = message.chat_id
+    if message.is_topic_message:
+        params["message_thread_id"] = message.message_thread_id
+    await context.bot.do_api_request(method, api_kwargs=params)
+
+
+async def send_draft(context, message, rich_message):
+    """Vaqtinchalik draft. Bir xil draft_id o'zgarishlari animatsiya bo'ladi."""
+    try:
+        await call_rich(
+            context,
+            "sendRichMessageDraft",
+            message,
+            draft_id=message.message_id,
+            rich_message=rich_message,
+        )
+        return True
+    except TelegramError as error:
+        logger.warning("Draft yuborilmadi: %s", error)
+        return False
+
+
+async def keep_thinking(context, message):
+    """Draft 30 soniyada o'chadi, shuning uchun yangilab turiladi."""
+    while await send_draft(context, message, {"html": THINKING_HTML}):
+        await asyncio.sleep(20)
+
+
+async def respond(update: Update, context: ContextTypes.DEFAULT_TYPE, answer_task):
+    """Thinking -> javobni animatsiya qilish -> yakuniy xabar."""
+    message = update.message
+    private = update.effective_chat.type == ChatType.PRIVATE  # draft faqat shaxsiy chatda
+
+    await context.bot.send_chat_action(
+        chat_id=update.effective_chat.id,
+        action=ChatAction.TYPING,
+    )
+    thinking = asyncio.create_task(keep_thinking(context, message)) if private else None
+
+    try:
+        answer = await answer_task
+    finally:
+        if thinking:
+            thinking.cancel()
+            with suppress(asyncio.CancelledError):
+                await thinking
+
+    if len(answer) > MAX_RICH_LENGTH:
+        await send_long_reply(update, answer)
+        return
+
+    if private:
+        step = max(20, len(answer) // DRAFT_FRAMES)
+        for end in range(step, len(answer), step):
+            partial = {"markdown": to_rich_markdown(answer[:end])}
+            if not await send_draft(context, message, partial):
+                break
+            await asyncio.sleep(DRAFT_DELAY)
+
+    try:
+        await call_rich(
+            context,
+            "sendRichMessage",
+            message,
+            rich_message={"markdown": to_rich_markdown(answer)},
+            reply_parameters={
+                "message_id": message.message_id,
+                "allow_sending_without_reply": True,
+            },
+        )
+    except TimedOut:
+        # Xabar yetib borgan bo'lishi mumkin, ikki marta yubormaymiz
+        logger.warning("sendRichMessage: javob kutish vaqti tugadi")
+    except TelegramError as error:
+        logger.warning("Rich xabar yuborilmadi, oddiy matn: %s", error)
+        await send_long_reply(update, answer)
 
 
 # ========== SO'ROV LIMITI ==========
@@ -511,13 +609,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await take_request(update):
         return
 
-    await context.bot.send_chat_action(
-        chat_id=update.effective_chat.id,
-        action=ChatAction.TYPING,
-    )
-
-    answer = await ask_ai(user_id, prompt, context)
-    await send_long_reply(update, answer)
+    await respond(update, context, ask_ai(user_id, prompt, context))
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -527,33 +619,26 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await take_request(update):
         return
 
-    await context.bot.send_chat_action(
-        chat_id=update.effective_chat.id,
-        action=ChatAction.TYPING,
-    )
+    async def photo_answer():
+        try:
+            # Telegram'dan eng yuqori sifatli rasmni olish
+            photo = update.message.photo[-1]
+            tg_file = await photo.get_file()
+            image_bytes = await tg_file.download_as_bytearray()
+            image_base64 = base64.b64encode(image_bytes).decode("utf-8")
+        except Exception:
+            logger.exception("Rasmni yuklab olishda xatolik")
+            return "Rasmni yuklab olishda xatolik yuz berdi."
 
-    try:
-        # Telegram'dan eng yuqori sifatli rasmni olish
-        photo = update.message.photo[-1]
-        tg_file = await photo.get_file()
-        image_bytes = await tg_file.download_as_bytearray()
-        image_base64 = base64.b64encode(image_bytes).decode("utf-8")
-    except Exception:
-        logger.exception("Rasmni yuklab olishda xatolik")
-        await update.message.reply_text(
-            "Rasmni yuklab olishda xatolik yuz berdi.",
-            reply_to_message_id=update.message.message_id,
+        return await ask_ai(
+            user_id=user_id,
+            prompt=caption,
+            context=context,
+            image_base64=image_base64,
+            mime_type="image/jpeg",
         )
-        return
 
-    answer = await ask_ai(
-        user_id=user_id,
-        prompt=caption,
-        context=context,
-        image_base64=image_base64,
-        mime_type="image/jpeg",
-    )
-    await send_long_reply(update, answer)
+    await respond(update, context, photo_answer())
 
 
 # ========== MAIN ==========
