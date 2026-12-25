@@ -29,6 +29,11 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 _admin_id = os.getenv("ADMIN_ID", "").strip()
 ADMIN_ID = int(_admin_id) if _admin_id.isdigit() else 0
 
+# Har bir user uchun kunlik limit (restartdan keyin ham shu qiymat)
+_daily_limit = os.getenv("DAILY_LIMIT", "").strip()
+DEFAULT_LIMIT = int(_daily_limit) if _daily_limit.isdigit() else 5
+MAX_LIMIT = 10000
+
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = os.getenv("MODEL", "openrouter/free")
 VISION_MODEL = os.getenv("VISION_MODEL") or MODEL
@@ -49,6 +54,9 @@ logger = logging.getLogger(__name__)
 user_history = {}
 known_users = {}   # user_id -> True (tartib saqlanadi)
 frozen_users = {}  # user_id -> muzlatish tugaydigan vaqt
+settings = {"limit": DEFAULT_LIMIT}  # umumiy kunlik limit
+exceptions = {}    # user_id -> alohida kunlik limit
+used_counts = {}   # user_id -> (sana, ishlatilgan so'rovlar)
 
 
 # ========== HTTP CLIENT ==========
@@ -180,7 +188,41 @@ async def send_long_reply(update: Update, text: str):
         )
 
 
-# ========== LIMIT (MUZLATISH) ==========
+# ========== KUNLIK LIMIT ==========
+
+def today():
+    return datetime.now(TZ).date()
+
+
+def user_limit(user_id):
+    return exceptions.get(user_id, settings["limit"])
+
+
+def used_today(user_id):
+    day, count = used_counts.get(user_id, (None, 0))
+    return count if day == today() else 0
+
+
+async def take_request(update: Update):
+    """Limit bor bo'lsa bittasini ishlatadi. Admin cheklanmaydi."""
+    user_id = update.effective_user.id
+    if user_id == ADMIN_ID:
+        return True
+
+    limit = user_limit(user_id)
+    used = used_today(user_id)
+    if used >= limit:
+        await update.message.reply_text(
+            f"⛔ Bugungi limitingiz tugadi ({limit} ta). "
+            "Limit 00:00 (GMT+5) da yangilanadi."
+        )
+        return False
+
+    used_counts[user_id] = (today(), used + 1)
+    return True
+
+
+# ========== MUZLATISH ==========
 
 UNITS = {
     "m": "minutes", "min": "minutes", "mins": "minutes", "daqiqa": "minutes",
@@ -243,7 +285,9 @@ async def gatekeeper(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 ADMIN_HELP = (
     "🛠 Admin panel\n\n"
-    "/limit ID vaqt - muzlatish (30min, 2hour, 1day)\n"
+    "/limit 5 - hammaga kunlik limit\n"
+    "/except ID 20 - bitta userga alohida limit (off - bekor)\n"
+    "/limit ID 30min - muzlatish (min, hour, day)\n"
     "/unlimit ID - muzlatishni bekor qilish"
 )
 
@@ -280,10 +324,18 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             active[user_id] = until
 
     if query.data == "admin:stats":
-        text = f"📊 Userlar: {len(known_users)}\n🧊 Muzlatilgan: {len(active)}"
+        text = (
+            f"📊 Userlar: {len(known_users)}\n"
+            f"🧊 Muzlatilgan: {len(active)}\n"
+            f"📏 Umumiy limit: {settings['limit']}\n"
+            f"⭐ Alohida limit: {len(exceptions)}"
+        )
     elif query.data == "admin:users":
-        ids = "\n".join(str(user_id) for user_id in list(known_users)[-100:])
-        text = "👥 Oxirgi userlar:\n" + (ids or "Hozircha yo'q")
+        rows = "\n".join(
+            f"{user_id} - {used_today(user_id)}/{user_limit(user_id)}"
+            for user_id in list(known_users)[-100:]
+        )
+        text = "👥 Oxirgi userlar (bugun/limit):\n" + (rows or "Hozircha yo'q")
     else:
         rows = "\n".join(
             f"{user_id} - {until:%d.%m.%Y %H:%M}"
@@ -300,19 +352,29 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.debug("Panel yangilanmadi: %s", error)
 
 
-async def limit_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def limit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/limit 5 - umumiy limit, /limit ID 30min - muzlatish."""
     if not is_admin(update):
         return
 
-    usage = "Format: /limit 123456789 30min\nVaqt: 30min, 2hour, 1day"
-    if len(context.args) < 2 or not context.args[0].isdigit():
-        await update.message.reply_text(usage)
+    args = context.args
+    help_text = "Umumiy limit: /limit 5\nMuzlatish: /limit 123456789 30min"
+
+    if len(args) == 1 and args[0].isdigit() and int(args[0]) <= MAX_LIMIT:
+        settings["limit"] = int(args[0])
+        await update.message.reply_text(
+            f"✅ Umumiy limit: kuniga {settings['limit']} ta."
+        )
         return
 
-    user_id = int(context.args[0])
-    duration = parse_duration("".join(context.args[1:]))
+    if len(args) < 2 or not args[0].isdigit():
+        await update.message.reply_text(help_text)
+        return
+
+    user_id = int(args[0])
+    duration = parse_duration("".join(args[1:]))
     if not duration:
-        await update.message.reply_text(usage)
+        await update.message.reply_text(help_text)
         return
 
     if user_id == ADMIN_ID:
@@ -331,6 +393,34 @@ async def limit_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🧊 {user_id} {until:%d.%m.%Y %H:%M} gacha muzlatildi (GMT+5).\n{note}"
     )
+
+
+async def except_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/except ID 20 - alohida limit, /except ID off - bekor qilish."""
+    if not is_admin(update):
+        return
+
+    args = context.args
+    help_text = "Format: /except 123456789 20\nBekor qilish: /except 123456789 off"
+
+    if len(args) != 2 or not args[0].isdigit():
+        await update.message.reply_text(help_text)
+        return
+
+    user_id, value = int(args[0]), args[1].lower()
+
+    if value == "off":
+        exceptions.pop(user_id, None)
+        await update.message.reply_text(
+            f"✅ {user_id} umumiy limitga qaytdi ({settings['limit']} ta)."
+        )
+    elif value.isdigit() and int(value) <= MAX_LIMIT:
+        exceptions[user_id] = int(value)
+        await update.message.reply_text(
+            f"✅ {user_id} uchun limit: kuniga {int(value)} ta."
+        )
+    else:
+        await update.message.reply_text(help_text)
 
 
 async def unlimit_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -383,6 +473,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not prompt or not prompt.strip():
         return
 
+    if not await take_request(update):
+        return
+
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id,
         action=ChatAction.TYPING,
@@ -395,6 +488,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     caption = update.message.caption or "Ushbu rasmda nima bor? Batafsil tushuntirib ber."
+
+    if not await take_request(update):
+        return
 
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id,
@@ -451,7 +547,8 @@ def main():
     app.add_handler(CommandHandler("start", start, filters=new_message))
     app.add_handler(CommandHandler("clear", clear, filters=new_message))
     app.add_handler(CommandHandler("admin", admin_panel, filters=new_message))
-    app.add_handler(CommandHandler("limit", limit_user, filters=new_message))
+    app.add_handler(CommandHandler("limit", limit_command, filters=new_message))
+    app.add_handler(CommandHandler("except", except_command, filters=new_message))
     app.add_handler(CommandHandler("unlimit", unlimit_user, filters=new_message))
     app.add_handler(CallbackQueryHandler(admin_callback, pattern="^admin:"))
 
