@@ -482,8 +482,8 @@ async def unlimit_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "👋 Salom! Men OpenRouter AI botman. 🤖\n\n"
-        "💬 Menga matn yoki 🖼 rasm (izoh bilan yoki izohsiz) yuboring.\n\n"
+        "👋 Salom! Men AbbosxonAI botman\n\n"
+        "💬 Menga matn yoki 🖼 rasm (izoh bilan yoki izohsiz) yuboring. Limitlar amal qiladi\n\n"
         "🧹 /clear - Suhbat tarixini tozalash",
         reply_to_message_id=update.message.message_id,
     )
