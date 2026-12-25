@@ -1,15 +1,21 @@
 import os
+import re
 import base64
 import asyncio
 import logging
 import httpx
 
-from telegram import Update
+from datetime import datetime, timedelta, timezone
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
+    CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
+    TypeHandler,
     ContextTypes,
     filters,
 )
@@ -19,21 +25,30 @@ from telegram.ext import (
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
+# Railway -> Variables dan olinadi
+_admin_id = os.getenv("ADMIN_ID", "").strip()
+ADMIN_ID = int(_admin_id) if _admin_id.isdigit() else 0
+
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = os.getenv("MODEL", "openrouter/free")
 VISION_MODEL = os.getenv("VISION_MODEL") or MODEL
 
 MAX_HISTORY = 20
+TZ = timezone(timedelta(hours=5))  # GMT+5
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# Bot tokeni logga yozilmasligi uchun
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
-# Har bir user uchun alohida tarix
+# Bazasiz: hammasi xotirada, restart bo'lsa tozalanadi
 user_history = {}
+known_users = {}   # user_id -> True (tartib saqlanadi)
+frozen_users = {}  # user_id -> muzlatish tugaydigan vaqt
 
 
 # ========== HTTP CLIENT ==========
@@ -165,6 +180,179 @@ async def send_long_reply(update: Update, text: str):
         )
 
 
+# ========== LIMIT (MUZLATISH) ==========
+
+UNITS = {
+    "m": "minutes", "min": "minutes", "mins": "minutes", "daqiqa": "minutes",
+    "h": "hours", "hour": "hours", "hours": "hours", "soat": "hours",
+    "d": "days", "day": "days", "days": "days", "kun": "days",
+}
+
+
+def parse_duration(text):
+    """30min, 2hour, 1day kabi matnni timedelta ga aylantiradi."""
+    match = re.fullmatch(r"(\d{1,4})\s*([a-z]+)", text.strip().lower())
+    if not match:
+        return None
+
+    value, unit = int(match.group(1)), match.group(2)
+    if value == 0 or unit not in UNITS:
+        return None
+
+    return timedelta(**{UNITS[unit]: value})
+
+
+def frozen_until(user_id):
+    until = frozen_users.get(user_id)
+    if until and datetime.now(TZ) >= until:
+        frozen_users.pop(user_id, None)
+        return None
+    return until
+
+
+def freeze_text(user_id, until):
+    return f"Siz {user_id} {until:%d.%m.%Y %H:%M} gacha muzlatildingiz. (GMT+5)"
+
+
+async def gatekeeper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Har bir update'dan oldin: ro'yxatga olish va muzlatishni tekshirish."""
+    user = update.effective_user
+    if not user or user.id == ADMIN_ID:
+        return
+
+    if user.id not in known_users:
+        known_users[user.id] = True
+        if ADMIN_ID:
+            try:
+                await context.bot.send_message(
+                    ADMIN_ID,
+                    f"🆕 Yangi user\nID: <code>{user.id}</code>",
+                    parse_mode="HTML",
+                )
+            except TelegramError as error:
+                logger.warning("Adminga xabar yuborilmadi: %s", error)
+
+    until = frozen_until(user.id)
+    if until:
+        if update.message:
+            await update.message.reply_text(freeze_text(user.id, until))
+        raise ApplicationHandlerStop
+
+
+# ========== ADMIN PANEL ==========
+
+ADMIN_HELP = (
+    "🛠 Admin panel\n\n"
+    "/limit ID vaqt - muzlatish (30min, 2hour, 1day)\n"
+    "/unlimit ID - muzlatishni bekor qilish"
+)
+
+ADMIN_KEYBOARD = InlineKeyboardMarkup([
+    [InlineKeyboardButton("📊 Statistika", callback_data="admin:stats")],
+    [
+        InlineKeyboardButton("👥 Userlar", callback_data="admin:users"),
+        InlineKeyboardButton("🧊 Muzlatilganlar", callback_data="admin:frozen"),
+    ],
+])
+
+
+def is_admin(update: Update):
+    return bool(ADMIN_ID) and update.effective_user.id == ADMIN_ID
+
+
+async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    await update.message.reply_text(ADMIN_HELP, reply_markup=ADMIN_KEYBOARD)
+
+
+async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update):
+        await query.answer("Faqat admin uchun.", show_alert=True)
+        return
+    await query.answer()
+
+    active = {}
+    for user_id in list(frozen_users):
+        until = frozen_until(user_id)
+        if until:
+            active[user_id] = until
+
+    if query.data == "admin:stats":
+        text = f"📊 Userlar: {len(known_users)}\n🧊 Muzlatilgan: {len(active)}"
+    elif query.data == "admin:users":
+        ids = "\n".join(str(user_id) for user_id in list(known_users)[-100:])
+        text = "👥 Oxirgi userlar:\n" + (ids or "Hozircha yo'q")
+    else:
+        rows = "\n".join(
+            f"{user_id} - {until:%d.%m.%Y %H:%M}"
+            for user_id, until in list(active.items())[:50]
+        )
+        text = "🧊 Muzlatilganlar (GMT+5):\n" + (rows or "Hozircha yo'q")
+
+    try:
+        await query.edit_message_text(
+            f"{ADMIN_HELP}\n\n{text}", reply_markup=ADMIN_KEYBOARD
+        )
+    except TelegramError as error:
+        # Masalan, matn o'zgarmagan bo'lsa
+        logger.debug("Panel yangilanmadi: %s", error)
+
+
+async def limit_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+
+    usage = "Format: /limit 123456789 30min\nVaqt: 30min, 2hour, 1day"
+    if len(context.args) < 2 or not context.args[0].isdigit():
+        await update.message.reply_text(usage)
+        return
+
+    user_id = int(context.args[0])
+    duration = parse_duration("".join(context.args[1:]))
+    if not duration:
+        await update.message.reply_text(usage)
+        return
+
+    if user_id == ADMIN_ID:
+        await update.message.reply_text("O'zingizni muzlata olmaysiz.")
+        return
+
+    until = datetime.now(TZ) + duration
+    frozen_users[user_id] = until
+
+    try:
+        await context.bot.send_message(user_id, freeze_text(user_id, until))
+        note = "Userga xabar yuborildi."
+    except TelegramError:
+        note = "Userga xabar yetib bormadi."
+
+    await update.message.reply_text(
+        f"🧊 {user_id} {until:%d.%m.%Y %H:%M} gacha muzlatildi (GMT+5).\n{note}"
+    )
+
+
+async def unlimit_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Format: /unlimit 123456789")
+        return
+
+    user_id = int(context.args[0])
+    if not frozen_users.pop(user_id, None):
+        await update.message.reply_text("Bu user muzlatilmagan.")
+        return
+
+    await update.message.reply_text(f"✅ {user_id} muzlatishdan chiqarildi.")
+    try:
+        await context.bot.send_message(user_id, "✅ Muzlatish bekor qilindi.")
+    except TelegramError as error:
+        logger.warning("Userga xabar yuborilmadi: %s", error)
+
+
 # ========== TELEGRAM COMMANDS ==========
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -245,6 +433,9 @@ def main():
             "BOT_TOKEN va OPENROUTER_API_KEY environment variable kerak!"
         )
 
+    if not ADMIN_ID:
+        logger.warning("ADMIN_ID sozlanmagan: admin funksiyalari o'chiq.")
+
     app = (
         Application.builder()
         .token(BOT_TOKEN)
@@ -253,10 +444,28 @@ def main():
         .build()
     )
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("clear", clear))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    # group=-1: boshqa handlerlardan oldin ishlaydi
+    app.add_handler(TypeHandler(Update, gatekeeper), group=-1)
+
+    new_message = filters.UpdateType.MESSAGE
+    app.add_handler(CommandHandler("start", start, filters=new_message))
+    app.add_handler(CommandHandler("clear", clear, filters=new_message))
+    app.add_handler(CommandHandler("admin", admin_panel, filters=new_message))
+    app.add_handler(CommandHandler("limit", limit_user, filters=new_message))
+    app.add_handler(CommandHandler("unlimit", unlimit_user, filters=new_message))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern="^admin:"))
+
+    # block=False: AI javob yozayotganda admin buyruqlari kutib qolmaydi
+    app.add_handler(
+        MessageHandler(filters.PHOTO & new_message, handle_photo, block=False)
+    )
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & new_message,
+            handle_message,
+            block=False,
+        )
+    )
 
     logger.info("Bot ishga tushdi!")
     app.run_polling()
